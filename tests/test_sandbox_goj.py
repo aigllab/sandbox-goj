@@ -1,6 +1,8 @@
 """Standalone unit tests for sandbox-goj."""
 
 import asyncio
+import json
+
 import httpx
 import pytest
 
@@ -132,6 +134,51 @@ async def test_gojudge_file_endpoints_sync_and_async(monkeypatch):
     assert await client.a_list_files() == {"fid-1": "input.txt"}
     assert await client.a_download_file("fid-1") == b"hello-file"
     await client.a_delete_file("fid-1")
+
+
+def test_run_code_compiles_caches_executes_and_cleans_up(monkeypatch):
+    run_requests = []
+    deleted_files = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/run":
+            payload = json.loads(request.content)
+            run_requests.append(payload)
+            if len(run_requests) == 1:
+                command = payload["cmd"][0]
+                assert command["copyOutCached"] == ["solution"]
+                assert command["procLimit"] > 0
+                assert "copyOut" not in command
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "status": "Accepted",
+                            "files": {"stdout": "", "stderr": ""},
+                            "fileIds": {"solution": "compiled-id"},
+                        }
+                    ],
+                )
+            command = payload["cmd"][0]
+            assert command["copyIn"] == {"solution": {"fileId": "compiled-id"}}
+            return httpx.Response(
+                200,
+                json=[{"status": "Accepted", "files": {"stdout": "hello\n", "stderr": ""}}],
+            )
+        if request.method == "DELETE" and request.url.path == "/file/compiled-id":
+            deleted_files.append("compiled-id")
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    _patch_httpx_transport(monkeypatch, handler)
+    result = GoJudgeClient(base_url="http://goj.local").run_code(
+        '#include <stdio.h>\nint main(void) { puts("hello"); }', language="c"
+    )
+
+    assert result["status"] == "Accepted"
+    assert result["stdout"] == "hello\n"
+    assert len(run_requests) == 2
+    assert deleted_files == ["compiled-id"]
 
 
 @pytest.mark.asyncio

@@ -176,7 +176,9 @@ class GoJudgeClient:
         payload, compiled = self._prepare_execution(
             code, language, stdin, time_limit_ms, memory_limit_mb, clock_limit_ms
         )
-        return self._decode_results(self.raw_run(payload), compiled)
+        if not compiled:
+            return self._decode_results(self.raw_run(payload), False)
+        return self._run_compiled_code(payload)
 
     async def a_run_code(
         self,
@@ -195,7 +197,9 @@ class GoJudgeClient:
             payload, compiled = self._prepare_execution(
                 code, language, stdin, time_limit_ms, memory_limit_mb, clock_limit_ms
             )
-            return self._decode_results(await self.a_raw_run(payload), compiled)
+            if not compiled:
+                return self._decode_results(await self.a_raw_run(payload), False)
+            return await self._a_run_compiled_code(payload)
 
         return await self.scheduler.schedule(
             func=_core_run,
@@ -206,6 +210,64 @@ class GoJudgeClient:
     # ----------------------------------------------------------------------
     # 内部辅助方法
     # ----------------------------------------------------------------------
+    def _run_compiled_code(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        compile_results = self.raw_run({"cmd": [self._compile_command(payload)]})
+        compile_result, file_id = self._validate_compile_result(compile_results)
+        if file_id is None:
+            return self._decode_results([compile_result], True)
+
+        try:
+            run_results = self.raw_run({"cmd": [self._run_command(payload, file_id)]})
+            if not isinstance(run_results, list) or len(run_results) != 1:
+                raise ProtocolError("Sandbox returned an invalid execution result")
+            return self._decode_results([compile_result, run_results[0]], True)
+        finally:
+            self.delete_file(file_id)
+
+    async def _a_run_compiled_code(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        compile_results = await self.a_raw_run({"cmd": [self._compile_command(payload)]})
+        compile_result, file_id = self._validate_compile_result(compile_results)
+        if file_id is None:
+            return self._decode_results([compile_result], True)
+
+        try:
+            run_results = await self.a_raw_run({"cmd": [self._run_command(payload, file_id)]})
+            if not isinstance(run_results, list) or len(run_results) != 1:
+                raise ProtocolError("Sandbox returned an invalid execution result")
+            return self._decode_results([compile_result, run_results[0]], True)
+        finally:
+            await self.a_delete_file(file_id)
+
+    @staticmethod
+    def _compile_command(payload: Dict[str, Any]) -> Dict[str, Any]:
+        commands = payload.get("cmd")
+        if not isinstance(commands, list) or len(commands) != 2:
+            raise ProtocolError("Compiled execution requires compile and run commands")
+        compile_command = dict(commands[0])
+        compile_command.pop("copyOut", None)
+        compile_command["copyOutCached"] = ["solution"]
+        return compile_command
+
+    @staticmethod
+    def _run_command(payload: Dict[str, Any], file_id: str) -> Dict[str, Any]:
+        commands = payload.get("cmd")
+        if not isinstance(commands, list) or len(commands) != 2:
+            raise ProtocolError("Compiled execution requires compile and run commands")
+        run_command = dict(commands[1])
+        run_command["copyIn"] = {"solution": {"fileId": file_id}}
+        return run_command
+
+    def _validate_compile_result(self, results: Any) -> tuple[Dict[str, Any], Optional[str]]:
+        if not isinstance(results, list) or len(results) != 1:
+            raise ProtocolError("Sandbox returned an invalid compilation result")
+        compile_result = self._parse_single_result(results[0])
+        if compile_result["status"] != "Accepted":
+            return results[0], None
+        file_ids = results[0].get("fileIds")
+        file_id = file_ids.get("solution") if isinstance(file_ids, dict) else None
+        if not isinstance(file_id, str) or not file_id:
+            raise ProtocolError("Compilation did not return a cached executable")
+        return results[0], file_id
     @staticmethod
     def _parse_single_result(res: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(res, dict) or not isinstance(res.get("status"), str) or not res["status"]:
@@ -325,6 +387,7 @@ class GoJudgeClient:
                     "cpuLimit": 10_000_000_000,
                     "clockLimit": 20_000_000_000,
                     "memoryLimit": 512 * 1024 * 1024,
+                    "procLimit": 64,
                     "copyIn": {src_name: {"content": code}},
                     "copyOut": ["solution"],
                 },

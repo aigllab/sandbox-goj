@@ -1,0 +1,54 @@
+name: go-judge
+
+services:
+  go-judge:
+    build:
+      context: .
+      args:
+        GOJUDGE_VERSION: ${GOJUDGE_VERSION:-v1.13.3}
+        EXTRA_PACKAGES: ${GOJUDGE_EXTRA_PACKAGES:-}
+    image: go-judge-sandbox:${GOJUDGE_VERSION:-v1.13.3}
+    restart: unless-stopped
+    privileged: true
+    shm_size: 256m
+    stop_grace_period: 10s
+    ports:
+      - "127.0.0.1:${GOJUDGE_HTTP_PORT:-5050}:5050"
+      - "127.0.0.1:${GOJUDGE_MONITOR_PORT:-5052}:5052"
+    volumes:
+      - go-judge-data:/opt/data
+    command:
+      - "-http-addr=:5050"
+      - "-monitor-addr=:5052"
+      - "-enable-metrics"
+      - "-dir=/opt/data"
+      - "-parallelism=${GOJUDGE_PARALLELISM:-8}"
+      - "-file-timeout=${GOJUDGE_FILE_TIMEOUT:-30m}"
+      - "-output-limit=${GOJUDGE_OUTPUT_LIMIT:-64m}"
+      - "-copy-out-limit=${GOJUDGE_COPY_OUT_LIMIT:-64m}"
+      - "-auth-token=${GO_JUDGE_AUTH_TOKEN:-}"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python3"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5050/version', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - go-judge-net
+
+volumes:
+  go-judge-data:
+    name: ${GOJUDGE_DATA_VOLUME:-go-judge-data}
+
+networks:
+  go-judge-net:
+    name: go-judge-net

@@ -1,0 +1,11 @@
+.git
+.env
+data
+scripts
+examples
+README.md
+*.log
+*.tar
+*.tar.gz
+__pycache__
+*.pyc
