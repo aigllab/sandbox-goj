@@ -52,6 +52,9 @@ class TaskScheduler:
             max_concurrency: 最大并行执行沙箱任务数。如果不传，自动依据环境变量
                              `GO_JUDGE_CONCURRENCY_LIMIT` 或宿主机 CPU 核心数计算。
             max_queue_size: 等待队列最大长度，超出则拒绝以防止过载。
+
+        Raises:
+            ValueError: max_concurrency 或 max_queue_size 小于 1。
         """
         # 自动探测容量: 优先环境变量，其次系统核心数 (保留保底值 4)
         if max_concurrency is not None:
@@ -80,6 +83,7 @@ class TaskScheduler:
 
     @property
     def max_concurrency(self) -> int:
+        """允许同时运行的最大任务数."""
         return self._max_concurrency
 
     @property
@@ -93,7 +97,12 @@ class TaskScheduler:
         return self._queue.qsize() if self._queue else 0
 
     def get_metrics(self) -> Dict[str, Any]:
-        """获取调度器当前状态指标."""
+        """获取调度器当前状态指标.
+
+        Returns:
+            指标字典，键包括 max_concurrency（并发上限）、in_flight（正在运行数）、
+            queued（排队等待数）、max_queue_size（队列容量）。
+        """
         return {
             "max_concurrency": self._max_concurrency,
             "in_flight": self._in_flight,
@@ -107,12 +116,22 @@ class TaskScheduler:
         priority: int = TaskPriority.NORMAL,
         timeout: Optional[float] = None,
     ) -> T:
-        """将异步任务提交到调度器并等待执行返回.
+        """将异步任务提交到调度器，按优先级排队并等待执行返回.
 
         Args:
-            func: 无参异步调用函数
-            priority: 任务优先级 (建议使用 TaskPriority)
-            timeout: 最大总等待与执行超时时间 (秒)
+            func: 无参异步调用函数（返回 awaitable 的可调用对象）。
+            priority: 任务优先级，数值越小越优先 (建议使用 TaskPriority)；
+                      同优先级按提交顺序执行。
+            timeout: 排队加执行的总超时秒数；默认不限制。
+
+        Returns:
+            func 的返回值。
+
+        Raises:
+            CapacityError: 等待队列已满，任务被拒绝。
+            RuntimeError: 调度器已关闭。
+            asyncio.TimeoutError: 超过 timeout 仍未完成（任务会被取消）。
+            asyncio.CancelledError: 调用方被取消时向上传播。
         """
         self._ensure_async_primitives()
         loop = asyncio.get_running_loop()
@@ -189,6 +208,10 @@ class TaskScheduler:
             self._dispatch()
 
     async def aclose(self):
+        """关闭调度器：取消所有排队与正在运行的任务并等待其退出.
+
+        关闭后再调用 schedule 会抛出 RuntimeError。
+        """
         self._closed = True
         if self._queue is not None:
             while not self._queue.empty():

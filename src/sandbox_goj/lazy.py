@@ -1,4 +1,4 @@
-"""Lazy compatibility objects; no runtime resources are created on import."""
+"""懒加载代理对象；导入本模块不会创建任何运行时资源。"""
 
 import threading
 
@@ -6,7 +6,14 @@ _UNSET = object()
 
 
 class Lazy:
-    """Thread-safe lazy proxy that defers instantiation until first attribute/call access."""
+    """线程安全的懒加载代理，首次属性访问或调用时才实例化目标对象。
+
+    使用双检锁保证多线程下工厂函数只执行一次；属性读写、调用、
+    布尔求值与 repr 均转发到实例化后的对象。
+
+    Args:
+        factory: 无参工厂函数，返回被代理的对象（允许返回 None）。
+    """
 
     def __init__(self, factory):
         object.__setattr__(self, "_factory", factory)

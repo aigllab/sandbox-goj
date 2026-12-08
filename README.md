@@ -4,15 +4,13 @@
 
 ## 特性
 
-- **双层 API**：既支持 `raw_run` / `a_raw_run` 透传原生 `/run` 载荷，也提供 `run_code` / `a_run_code` 快速执行 Python / C / C++。
-- **文件管理接口**：完整支持 `/file` 端点（`list_files`、`upload_file`、`download_file`、`delete_file` 及异步 `a_*` 版本）。
-- **向后/向前兼容认证**：默认不发送认证头（兼容内网无认证集群）；支持通过 `GO_JUDGE_AUTH_TOKEN`、显式 `auth_token` 或自定义 `headers` 接入受保护网关，遇到 `401`/`403` 抛出 `AuthenticationError`。
-- **优先级并发调度**：内置 `TaskScheduler`（`INTERACTIVE` / `NORMAL` / `BATCH`），支持环境变量或 CPU 核数自适应并发、有界队列保护（`CapacityError`）与延迟事件循环绑定。
-- **零导入副作用**：全局单例 `goj_client`、`default_scheduler` 均通过线程安全双检锁 `Lazy` 代理延迟初始化。
+- **双层 API**：`run_code` / `a_run_code` 快速执行 Python / C / C++ 并清洗评测结果；`raw_run` / `a_raw_run` 直接提交原生执行请求字典。
+- **文件缓存**：上传、列表、下载、删除，均提供同步与异步版本。
+- **灵活认证**：默认不发送认证头（兼容无认证内网部署）；支持环境变量、显式令牌或自定义网关头，认证失败抛出 `AuthenticationError`。
+- **优先级并发调度**：内置 `TaskScheduler`（`INTERACTIVE` / `NORMAL` / `BATCH`），并发自适应、有界队列过载保护（`CapacityError`）。
+- **零导入副作用**：全局单例 `goj_client`、`default_scheduler` 经线程安全 `Lazy` 代理延迟初始化。
 
 ## 安装
-
-通过 Git 安装：
 
 ```bash
 uv add git+https://github.com/aigllab/sandbox-goj.git
@@ -27,68 +25,112 @@ uv build
 uv add dist/sandbox_goj-0.1.0-py3-none-any.whl
 ```
 
-## 快速开始
+## 初始化
 
-### 1. 同步执行代码
+最小配置（读取环境变量，默认连接 `http://127.0.0.1:5050`）：
+
 ```python
-from sandbox_goj import run_code
+from sandbox_goj import GoJudgeClient
 
-res = run_code('print("Hello GoJudge")', language="python")
-print(res["status"], res["stdout"])
+client = GoJudgeClient()
 ```
 
-### 2. 异步优先级调度
-```python
-import asyncio
-from sandbox_goj import TaskPriority, a_run_code
+常用配置（自定义地址、认证、超时与网关头）：
 
-async def main():
-    res = await a_run_code(
-        "print(1 + 2)",
-        language="python",
-        priority=TaskPriority.INTERACTIVE,
-        schedule_timeout=5.0,
-    )
-    print(res["stdout"])
-
-asyncio.run(main())
-```
-
-### 3. 带认证与自定义网关头
 ```python
 from sandbox_goj import GoJudgeClient
 
 client = GoJudgeClient(
     base_url="https://sandbox.example.com",
     auth_token="your-secret-token",
+    timeout=30.0,
     headers={"X-Tenant-Id": "edu-001"},
 )
-print(client.get_version())
 ```
 
-### 4. `/file` 文件预上传与复用
-```python
-from sandbox_goj import GoJudgeClient
-
-client = GoJudgeClient()
-file_id = client.upload_file("data.txt", "10 20\n")
-print(client.list_files())
-client.delete_file(file_id)
-```
-
-## 环境变量
-
-| 变量名 | 说明 | 默认值 |
+| 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `GO_JUDGE_API_BASE` | Go Judge 服务地址 | `http://127.0.0.1:5050` |
-| `GO_JUDGE_AUTH_TOKEN` | Bearer Token（可选） | 不设置 |
-| `GO_JUDGE_CONCURRENCY_LIMIT` | 调度器最大并发数 | `max(2, cpu_count)` |
+| `GO_JUDGE_API_BASE` | 服务基础地址 | `http://127.0.0.1:5050` |
+| `GO_JUDGE_AUTH_TOKEN` | 认证令牌（可选） | 不设置 |
+| `GO_JUDGE_CONCURRENCY_LIMIT` | 默认调度器最大并发数 | `max(2, cpu_count)` |
+
+## 快速开始
+
+### 同步执行代码
+
+完整示例见 [examples/quickstart_sync.py](examples/quickstart_sync.py)（CI 已验证）：
+
+```python
+# examples/quickstart_sync.py
+"""同步快速上手：用 run_code 执行 Python 与 C 代码并读取评测结果。"""
+
+from sandbox_goj import run_code
+
+
+def main():
+    py_result = run_code('print("Hello GoJudge")', language="python")
+    print("Python:", py_result["status"], repr(py_result["stdout"]))
+    print("耗时(ms):", py_result["time_ms"], "内存(kB):", py_result["memory_kb"])
+
+    c_result = run_code(
+        '#include <stdio.h>\nint main(void) { puts("Hello from C"); return 0; }',
+        language="c",
+    )
+    print("C:", c_result["status"], repr(c_result["stdout"]))
+    return {"python": py_result, "c": c_result}
+
+
+if __name__ == "__main__":
+    main()
+```
+
+返回字典的键（`status`、`stdout`、`stderr`、`exit_status`、`time_ms`、`memory_kb`、`raw_result`）与状态取值见 [API 参考 §8](docs/api-reference.md#8-返回值字典-schema)。
+
+### 异步优先级执行
+
+完整示例见 [examples/async_quickstart.py](examples/async_quickstart.py)（CI 已验证）：
+
+```python
+# examples/async_quickstart.py
+"""异步快速上手：用 a_run_code 以交互优先级执行代码并设置总超时。"""
+
+import asyncio
+
+from sandbox_goj import TaskPriority, a_run_code
+
+
+async def main():
+    result = await a_run_code(
+        'print("Hello Async")',
+        language="python",
+        priority=TaskPriority.INTERACTIVE,
+        schedule_timeout=5.0,
+    )
+    print(result["status"], repr(result["stdout"]))
+    return result
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+注意：同步 `run_code` 不经过调度器；排队、限流与优先级仅对异步 `a_run_code` 生效。
+
+## 文档导航
+
+- [API 参考](docs/api-reference.md)：全部公开方法的签名、入参、返回值、异常与完整示例
+- [进阶用法](docs/advanced.md)：调度器调优、原生执行入参字典、编译两阶段、错误处理策略
+- [examples/](examples/)：可直接运行的完整示例（`uv run python examples/quickstart_sync.py`）
+- [本地部署指南](go-judge-deploy/README.md)：Docker Compose 启动 Go Judge 服务
 
 ## 开发与测试
 
 ```bash
 uv sync
-uv run pytest -m "not integration"
-uv run ruff check src tests
+uv run pytest -m "not integration"   # 单元测试与示例验证，无需真实服务
+uv run ruff check src tests examples
 uv build
 ```
+
+连接真实服务的集成测试：先按[部署指南](go-judge-deploy/README.md)启动服务，再运行
+`GO_JUDGE_API_BASE=http://127.0.0.1:5050 uv run pytest -m integration`。

@@ -91,40 +91,13 @@ export GO_JUDGE_API_BASE=http://127.0.0.1:5050
 uv run --project .. python examples/client_quickstart.py
 ```
 
-Python 代码中可以直接调用公开 API：
+也可以运行仓库根目录的完整示例（CI 已验证）：
 
-```python
-from sandbox_goj import GoJudgeClient
-
-client = GoJudgeClient()
-print(client.get_version())
-
-result = client.run_code('print("hello")', language="python")
-print(result["status"], result["stdout"])
+```bash
+uv run --project .. python ../examples/quickstart_sync.py
 ```
 
-异步执行和优先级调度：
-
-```python
-import asyncio
-
-from sandbox_goj import TaskPriority, a_run_code
-
-
-async def main():
-    result = await a_run_code(
-        "print(1 + 2)",
-        language="python",
-        priority=TaskPriority.INTERACTIVE,
-        schedule_timeout=5,
-    )
-    print(result["stdout"])
-
-
-asyncio.run(main())
-```
-
-`GoJudgeClient` 同时提供 `raw_run`、`get_config` 和 `/file` 文件接口。`run_code` 返回清洗后的 `status`、`stdout`、`stderr`、耗时和内存指标；`raw_run` 则返回 Go Judge 原始响应数组。
+SDK 的安装、初始化与全部方法参考见 [主 README](../README.md) 和 [API 参考](../docs/api-reference.md)；调度器与错误处理见 [进阶用法](../docs/advanced.md)。
 
 `Accepted` 表示程序正常执行结束，不代表输出满足业务预期。调用方仍需自行比较 stdout 或执行自己的判定逻辑。
 
