@@ -26,7 +26,7 @@ sandbox_goj Python 客户端 / 测试
               +-- CPU、内存、进程和输出限制
 ```
 
-`sandbox_goj` 的异步调度器负责应用侧排队和并发控制；Go Judge 的 `GOJUDGE_PARALLELISM` 负责服务端同时执行上限。两者建议配置为相同数量，避免应用侧不断发送服务端无力处理的任务。
+`sandbox_goj` 的调度器支持单机多 Worker（基于 `flock` 租约）的并发与内存预算控制；Go Judge 的 `GOJUDGE_PARALLELISM` 负责服务端同时执行上限。两者建议保持匹配，避免应用侧持续发送服务端无力处理的任务。首次运行 `./scripts/up.sh` 时会自动探测宿主机 CPU 与内存并生成对应档位的 `.env`（`docker-compose.yml` 默认以 2核2G 保守配置兜底）。
 
 ## 前置条件
 
@@ -64,7 +64,7 @@ cp -n .env.example .env
 
 `up.sh` 会：
 
-1. 补齐缺失的 `.env`
+1. 若不存在 `.env`，按宿主机 CPU 与内存档位（2C2G / 4C4G / 8G+）自动生成并调优 `.env`
 2. 校验 Compose 配置
 3. 构建镜像并强制重建容器
 4. 等待服务健康
@@ -110,10 +110,14 @@ SDK 的安装、初始化与全部方法参考见 [主 README](../README.md) 和
 | `GOJUDGE_VERSION` | `v1.13.3` | Go Judge 镜像版本 |
 | `GOJUDGE_HTTP_PORT` | `5050` | 宿主 REST API 端口 |
 | `GOJUDGE_MONITOR_PORT` | `5052` | 宿主 Prometheus 端口 |
-| `GOJUDGE_PARALLELISM` | `8` | Go Judge 服务端并发上限 |
-| `GOJUDGE_OUTPUT_LIMIT` | `64m` | 服务端输出上限 |
-| `GOJUDGE_COPY_OUT_LIMIT` | `64m` | copyOut/copyOutCached 上限 |
-| `GOJUDGE_FILE_TIMEOUT` | `30m` | 文件缓存保留时间 |
+| `GOJUDGE_PARALLELISM` | `2` | Go Judge 服务端并发上限（2C2G 默认 2，可按机器调高） |
+| `GOJUDGE_PRE_FORK` | `1` | Go Judge 预创建沙箱工作进程数 |
+| `GOJUDGE_MEM_LIMIT` | `1024m` | 容器总内存上限（防止极端编译打爆宿主机） |
+| `GOJUDGE_SHM_SIZE` | `128m` | 容器 `/dev/shm` 大小 |
+| `GOJUDGE_PIDS_LIMIT` | `256` | 容器进程数上限 |
+| `GOJUDGE_OUTPUT_LIMIT` | `16m` | 服务端输出上限 |
+| `GOJUDGE_COPY_OUT_LIMIT` | `16m` | copyOut/copyOutCached 上限 |
+| `GOJUDGE_FILE_TIMEOUT` | `10m` | 文件缓存保留时间 |
 | `GO_JUDGE_AUTH_TOKEN` | 空 | 可选 Bearer Token，服务端和客户端共用 |
 | `GOJUDGE_EXTRA_PACKAGES` | 空 | 镜像构建时额外安装的 apt 包 |
 | `GOJUDGE_DATA_VOLUME` | `go-judge-data` | Docker 数据卷名 |
@@ -123,7 +127,11 @@ SDK 的安装、初始化与全部方法参考见 [主 README](../README.md) 和
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `GO_JUDGE_API_BASE` | `http://127.0.0.1:5050` | Python 客户端服务地址 |
-| `GO_JUDGE_CONCURRENCY_LIMIT` | `max(2, cpu_count)` | Python scheduler 应用侧并发上限 |
+| `GO_JUDGE_CONCURRENCY_LIMIT` | 按 CPU/内存自动推导 | Python scheduler 应用侧并发上限 |
+| `GO_JUDGE_MEMORY_BUDGET_MB` | 按内存自动推导 | 应用侧并发总内存预算 (MB) |
+| `GO_JUDGE_COMPILE_MEMORY_MB` | `384` / `512` | C/C++ 编译内存上限 (MB) |
+| `GO_JUDGE_CPP_OPT` | `-O2` | C/C++ 默认编译优化级别 |
+| `GO_JUDGE_SHARED_LIMITER` | 启用 | 单机多 Worker 跨进程共享限制器开关 |
 
 修改普通运行参数后：
 

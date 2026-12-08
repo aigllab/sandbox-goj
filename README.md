@@ -5,9 +5,11 @@
 ## 特性
 
 - **双层 API**：`run_code` / `a_run_code` 快速执行 Python / C / C++ 并清洗评测结果；`raw_run` / `a_raw_run` 直接提交原生执行请求字典。
+- **HTTP 连接池复用**：内置线程安全的同步连接池与事件循环感知的异步连接池，消除短连接建连与 `TIME_WAIT` 开销，支持 `with` / `async with` 生命周期管理。
 - **文件缓存**：上传、列表、下载、删除，均提供同步与异步版本。
 - **灵活认证**：默认不发送认证头（兼容无认证内网部署）；支持环境变量、显式令牌或自定义网关头，认证失败抛出 `AuthenticationError`。
-- **优先级并发调度**：内置 `TaskScheduler`（`INTERACTIVE` / `NORMAL` / `BATCH`），并发自适应、有界队列过载保护（`CapacityError`）。
+- **单机多进程智能限制器**：`TaskScheduler` 支持跨 Worker（基于 POSIX `flock` 租约，崩溃自动回收）、硬件/cgroup 自适应并发与内存预算准入、优先级调度（`INTERACTIVE` / `NORMAL` / `BATCH`），同步 `run_code` 与异步 `a_run_code` 统一受控。
+- **2核2G 小内存兼容**：按机器/容器可用内存自动封顶并发与编译预算（2G 档默认 C++ `-O2` 与 `384 MB` 编译上限）。
 - **零导入副作用**：全局单例 `goj_client`、`default_scheduler` 经线程安全 `Lazy` 代理延迟初始化。
 
 ## 安装
@@ -52,7 +54,14 @@ client = GoJudgeClient(
 | --- | --- | --- |
 | `GO_JUDGE_API_BASE` | 服务基础地址 | `http://127.0.0.1:5050` |
 | `GO_JUDGE_AUTH_TOKEN` | 认证令牌（可选） | 不设置 |
-| `GO_JUDGE_CONCURRENCY_LIMIT` | 默认调度器最大并发数 | `max(2, cpu_count)` |
+| `GO_JUDGE_CONCURRENCY_LIMIT` | 默认调度器最大并发数 | 按 CPU 与可用内存自动推导（2C2G 为 `2`） |
+| `GO_JUDGE_MEMORY_BUDGET_MB` | 并发任务总内存预算 (MB) | 按机器/cgroup 内存自动推导（2C2G 为 `700`） |
+| `GO_JUDGE_COMPILE_MEMORY_MB` | C/C++ 编译阶段内存上限 (MB) | `384`（<=2.5G 内存）/ `512`（>=4G 内存） |
+| `GO_JUDGE_CPP_OPT` | C/C++ 编译优化级别 | `-O2` |
+| `GO_JUDGE_SHARED_LIMITER` | 是否启用单机跨进程共享限制器 | 启用（设为 `0` / `false` 关闭） |
+| `GO_JUDGE_LIMITER_DIR` | 跨进程租约目录 | `/dev/shm/sandbox-goj`（回退系统临时目录） |
+| `GO_JUDGE_MAX_CONNECTIONS` | HTTP 连接池最大连接数 | `max(16, max_concurrency * 4)` |
+| `GO_JUDGE_MAX_KEEPALIVE_CONNECTIONS` | HTTP 连接池保活连接数 | `max(8, max_concurrency * 2)` |
 
 ## 快速开始
 
@@ -114,7 +123,7 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-注意：同步 `run_code` 不经过调度器；排队、限流与优先级仅对异步 `a_run_code` 生效。
+注意：同步 `run_code` 与异步 `a_run_code` 默认均受共享限制器保护（可传 `use_limiter=False` 显式绕过）；完整优先级与异步超时调度请使用 `a_run_code`。在长期运行的服务中推荐复用 `GoJudgeClient` 实例并在退出时调用 `close()` / `await aclose()`（或使用 `with` / `async with`）。
 
 ## 文档导航
 

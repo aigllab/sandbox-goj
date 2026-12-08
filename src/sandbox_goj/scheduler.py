@@ -1,21 +1,30 @@
 """Go Judge 沙箱并发感知调度器 (TaskScheduler).
 
-提供面向教育智能体和评测任务的限流、排队与优先级调度机制:
-1. 动态感知与自适应容量配置 (基于系统 CPU 核心数或环境变量)
-2. 优先级排队控制 (优先保证学生即时交互，批量用例/背景判题排队)
-3. 实时并发状态与指标观测 (in_flight 正在运行数, queued 排队等待数)
+提供面向判题服务与智能体的限流、内存预算准入、排队与优先级调度机制:
+1. 硬件自适应与容器 cgroup 感知容量配置（兼容 2核2G 等小内存服务器）
+2. 单机多进程共享协调（基于 POSIX flock 租约，崩溃自动回收）
+3. 优先级排队控制（INTERACTIVE > NORMAL > BATCH）与双维度准入（并发槽位 + 内存预算）
+4. 异步 `schedule()` 与同步 `run_sync()` 统一受控
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import threading
+import time
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
 
 from sandbox_goj.errors import CapacityError
 from sandbox_goj.lazy import Lazy
+from sandbox_goj.limiter import (
+    POSIX_FLOCK_AVAILABLE,
+    CrossProcessLimiter,
+    compute_default_limits,
+    scope_for_base_url,
+)
 
 T = TypeVar("T")
 
@@ -34,106 +43,251 @@ class QueuedTask:
 
     priority: int
     task_id: int
-    func: Callable[[], Awaitable[Any]] = field(compare=False)
-    future: asyncio.Future = field(compare=False)
+    memory_mb: int = field(default=0, compare=False)
+    func: Callable[[], Awaitable[Any]] = field(default=None, compare=False)  # type: ignore[assignment]
+    future: asyncio.Future = field(default=None, compare=False)  # type: ignore[assignment]
+
+
+def _env_flag_disabled(name: str) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return False
+    return raw.strip().lower() in ("0", "false", "no", "off")
 
 
 class TaskScheduler:
-    """并发感知与限流调度器."""
+    """并发与内存预算感知调度器（支持进程内与单机跨进程模式）."""
 
     def __init__(
         self,
         max_concurrency: Optional[int] = None,
         max_queue_size: int = 100,
+        max_memory_mb: Optional[int] = None,
+        shared: Optional[bool] = None,
+        scope: Optional[str] = None,
+        limiter_dir: Optional[str] = None,
     ) -> None:
         """初始化调度器.
 
         Args:
-            max_concurrency: 最大并行执行沙箱任务数。如果不传，自动依据环境变量
-                             `GO_JUDGE_CONCURRENCY_LIMIT` 或宿主机 CPU 核心数计算。
-            max_queue_size: 等待队列最大长度，超出则拒绝以防止过载。
-
-        Raises:
-            ValueError: max_concurrency 或 max_queue_size 小于 1。
+            max_concurrency: 最大并行执行沙箱任务数；未传时读取 `GO_JUDGE_CONCURRENCY_LIMIT`
+                             或根据宿主机/容器 CPU 与内存自动推导。
+            max_queue_size: 等待队列最大长度，超出则抛出 CapacityError 防止过载。
+            max_memory_mb: 并发任务总内存预算 (MB)；未传时读取 `GO_JUDGE_MEMORY_BUDGET_MB`
+                           或根据可用内存自动推导。
+            shared: 是否启用单机跨进程共享限制器；默认 False（保证独立实例化隔离），
+                    `default_scheduler` 与按地址隔离的客户端默认启用 True。
+            scope: 跨进程共享限制器作用域标识（不同作用域之间配额互不干扰）。
+            limiter_dir: 跨进程租约目录（默认读取 `GO_JUDGE_LIMITER_DIR` 或使用 `/dev/shm`）。
         """
-        # 自动探测容量: 优先环境变量，其次系统核心数 (保留保底值 4)
+        defaults = compute_default_limits()
+
         if max_concurrency is not None:
-            self._max_concurrency = max_concurrency
+            self._max_concurrency = int(max_concurrency)
         else:
             env_limit = os.getenv("GO_JUDGE_CONCURRENCY_LIMIT")
-            if env_limit is not None:
-                self._max_concurrency = int(env_limit)
-            else:
-                cpu_count = os.cpu_count() or 4
-                self._max_concurrency = max(2, cpu_count)
+            self._max_concurrency = (
+                int(env_limit) if env_limit is not None else defaults["max_concurrency"]
+            )
 
-        if self._max_concurrency < 1 or max_queue_size < 1:
-            raise ValueError("Concurrency and queue capacity must be positive")
-        self._running = {}
+        if max_memory_mb is not None:
+            self._max_memory_mb = int(max_memory_mb)
+        else:
+            env_mem = os.getenv("GO_JUDGE_MEMORY_BUDGET_MB")
+            self._max_memory_mb = (
+                int(env_mem) if env_mem is not None else defaults["max_memory_mb"]
+            )
+
+        if self._max_concurrency < 1 or max_queue_size < 1 or self._max_memory_mb < 1:
+            raise ValueError("Concurrency, memory budget, and queue capacity must be positive")
+
+        if shared is not None:
+            use_shared = bool(shared)
+        elif scope is not None or os.getenv("GO_JUDGE_LIMITER_SCOPE"):
+            use_shared = not _env_flag_disabled("GO_JUDGE_SHARED_LIMITER")
+        else:
+            use_shared = False
+
+        self._shared = bool(use_shared and POSIX_FLOCK_AVAILABLE)
+        self._max_queue_size = int(max_queue_size)
+
+        if self._shared:
+            resolved_scope = (
+                scope
+                or os.getenv("GO_JUDGE_LIMITER_SCOPE")
+                or scope_for_base_url(os.getenv("GO_JUDGE_API_BASE", "http://127.0.0.1:5050"))
+            )
+            self._scope: Optional[str] = resolved_scope
+            self._cross_limiter: Optional[CrossProcessLimiter] = CrossProcessLimiter(
+                max_concurrency=self._max_concurrency,
+                max_memory_mb=self._max_memory_mb,
+                max_queue_size=self._max_queue_size,
+                scope=resolved_scope,
+                limiter_dir=limiter_dir,
+            )
+        else:
+            self._scope = scope
+            self._cross_limiter = None
+
+        self._running: Dict[int, asyncio.Task[Any]] = {}
         self._closed = False
-        self._max_queue_size = max_queue_size
         self._queue: Optional[asyncio.PriorityQueue[QueuedTask]] = None
-        self._in_flight = 0
+        self._bound_loop: Optional[asyncio.AbstractEventLoop] = None
         self._task_counter = 0
 
+        self._sync_cond = threading.Condition()
+        self._local_in_flight = 0
+        self._local_used_memory_mb = 0
+        self._local_queued = 0
+
     def _ensure_async_primitives(self) -> None:
-        """延迟初始化 asyncio 原语，确保绑定在当前运行的事件循环中."""
-        if self._queue is None:
+        """延迟初始化 asyncio 原语，并在事件循环重建后自动重新绑定."""
+        loop = asyncio.get_running_loop()
+        if self._queue is None or (
+            self._bound_loop is not None
+            and self._bound_loop is not loop
+            and self._bound_loop.is_closed()
+            and self._local_in_flight == 0
+        ):
             self._queue = asyncio.PriorityQueue(maxsize=self._max_queue_size)
+            self._bound_loop = loop
 
     @property
     def max_concurrency(self) -> int:
-        """允许同时运行的最大任务数."""
         return self._max_concurrency
+
+    @property
+    def max_memory_mb(self) -> int:
+        return self._max_memory_mb
+
+    @property
+    def shared(self) -> bool:
+        return self._shared
+
+    @property
+    def scope(self) -> Optional[str]:
+        return self._scope
 
     @property
     def in_flight(self) -> int:
         """当前正在沙箱内运行的任务数."""
-        return self._in_flight
+        if self._cross_limiter is not None:
+            return self._cross_limiter.get_state()["in_flight"]
+        with self._sync_cond:
+            return self._local_in_flight
+
+    @property
+    def used_memory_mb(self) -> int:
+        """当前已占用的内存预算 (MB)."""
+        if self._cross_limiter is not None:
+            return self._cross_limiter.get_state()["used_memory_mb"]
+        with self._sync_cond:
+            return self._local_used_memory_mb
 
     @property
     def queued(self) -> int:
         """当前在队列中等待的任务数."""
-        return self._queue.qsize() if self._queue else 0
+        if self._cross_limiter is not None:
+            return self._cross_limiter.get_state()["queued"]
+        with self._sync_cond:
+            async_queued = self._queue.qsize() if self._queue else 0
+            return self._local_queued + async_queued
 
     def get_metrics(self) -> Dict[str, Any]:
-        """获取调度器当前状态指标.
+        """获取调度器当前状态指标."""
+        if self._cross_limiter is not None:
+            state = self._cross_limiter.get_state()
+            in_flight = state["in_flight"]
+            used_memory_mb = state["used_memory_mb"]
+            queued = state["queued"]
+        else:
+            with self._sync_cond:
+                in_flight = self._local_in_flight
+                used_memory_mb = self._local_used_memory_mb
+                async_queued = self._queue.qsize() if self._queue else 0
+                queued = self._local_queued + async_queued
 
-        Returns:
-            指标字典，键包括 max_concurrency（并发上限）、in_flight（正在运行数）、
-            queued（排队等待数）、max_queue_size（队列容量）。
-        """
         return {
             "max_concurrency": self._max_concurrency,
-            "in_flight": self._in_flight,
-            "queued": self.queued,
+            "max_memory_mb": self._max_memory_mb,
+            "in_flight": in_flight,
+            "used_memory_mb": used_memory_mb,
+            "queued": queued,
             "max_queue_size": self._max_queue_size,
+            "shared": self._shared,
+            "scope": self._scope,
         }
+
+    def _validate_memory_budget(self, memory_mb: int) -> None:
+        if memory_mb < 0:
+            raise ValueError("Task memory requirement must be non-negative")
+        if memory_mb > self._max_memory_mb:
+            raise CapacityError(
+                f"Task memory requirement ({memory_mb} MB) exceeds limiter budget ({self._max_memory_mb} MB)"
+            )
 
     async def schedule(
         self,
         func: Callable[[], Awaitable[T]],
         priority: int = TaskPriority.NORMAL,
         timeout: Optional[float] = None,
+        memory_mb: int = 0,
     ) -> T:
-        """将异步任务提交到调度器，按优先级排队并等待执行返回.
+        """将异步任务提交到调度器并等待执行返回.
 
         Args:
-            func: 无参异步调用函数（返回 awaitable 的可调用对象）。
-            priority: 任务优先级，数值越小越优先 (建议使用 TaskPriority)；
-                      同优先级按提交顺序执行。
-            timeout: 排队加执行的总超时秒数；默认不限制。
-
-        Returns:
-            func 的返回值。
-
-        Raises:
-            CapacityError: 等待队列已满，任务被拒绝。
-            RuntimeError: 调度器已关闭。
-            asyncio.TimeoutError: 超过 timeout 仍未完成（任务会被取消）。
-            asyncio.CancelledError: 调用方被取消时向上传播。
+            func: 无参异步调用函数
+            priority: 任务优先级 (建议使用 TaskPriority)
+            timeout: 最大总等待与执行超时时间 (秒)
+            memory_mb: 本次任务预估占用的内存预算 (MB)
         """
+        if self._closed:
+            raise RuntimeError("Scheduler is closed")
+        self._validate_memory_budget(memory_mb)
+
+        if self._cross_limiter is not None:
+            return await self._schedule_shared(func, priority, timeout, memory_mb)
+        return await self._schedule_local(func, priority, timeout, memory_mb)
+
+    async def _schedule_shared(
+        self,
+        func: Callable[[], Awaitable[T]],
+        priority: int,
+        timeout: Optional[float],
+        memory_mb: int,
+    ) -> T:
+        assert self._cross_limiter is not None
+        start = time.monotonic()
+        lease = await self._cross_limiter.acquire_async(
+            memory_mb=memory_mb, priority=priority, timeout=timeout
+        )
+        self._task_counter += 1
+        task_id = self._task_counter
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._running[task_id] = current_task
+        try:
+            if self._closed:
+                raise RuntimeError("Scheduler is closed")
+            if timeout is not None:
+                remaining = timeout - (time.monotonic() - start)
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                return await asyncio.wait_for(func(), remaining)
+            return await func()
+        finally:
+            self._running.pop(task_id, None)
+            lease.release()
+
+    async def _schedule_local(
+        self,
+        func: Callable[[], Awaitable[T]],
+        priority: int,
+        timeout: Optional[float],
+        memory_mb: int,
+    ) -> T:
         self._ensure_async_primitives()
+        assert self._queue is not None
         loop = asyncio.get_running_loop()
         future: asyncio.Future[T] = loop.create_future()
 
@@ -141,17 +295,21 @@ class TaskScheduler:
         item = QueuedTask(
             priority=priority,
             task_id=self._task_counter,
+            memory_mb=memory_mb,
             func=func,
             future=future,
         )
 
-        if getattr(self, "_closed", False):
-            raise RuntimeError("Scheduler is closed")
         self._purge_cancelled()
-        try:
-            self._queue.put_nowait(item)
-        except asyncio.QueueFull as exc:
-            raise CapacityError(f"Scheduler queue is full (max: {self._max_queue_size})") from exc
+        with self._sync_cond:
+            total_queued = self._local_queued + self._queue.qsize()
+            if total_queued >= self._max_queue_size:
+                raise CapacityError(f"Scheduler queue is full (max: {self._max_queue_size})")
+            try:
+                self._queue.put_nowait(item)
+            except asyncio.QueueFull as exc:
+                raise CapacityError(f"Scheduler queue is full (max: {self._max_queue_size})") from exc
+
         self._dispatch()
         try:
             if timeout is not None:
@@ -165,7 +323,82 @@ class TaskScheduler:
                     await asyncio.gather(running, return_exceptions=True)
                 self._purge_cancelled()
 
-    def _purge_cancelled(self):
+    def run_sync(
+        self,
+        func: Callable[[], T],
+        priority: int = TaskPriority.NORMAL,
+        timeout: Optional[float] = None,
+        memory_mb: int = 0,
+    ) -> T:
+        """以同步方式向限制器申请并发与内存预算租约后执行任务."""
+        if self._closed:
+            raise RuntimeError("Scheduler is closed")
+        self._validate_memory_budget(memory_mb)
+
+        if self._cross_limiter is not None:
+            lease = self._cross_limiter.acquire_sync(
+                memory_mb=memory_mb, priority=priority, timeout=timeout
+            )
+            try:
+                if self._closed:
+                    raise RuntimeError("Scheduler is closed")
+                return func()
+            finally:
+                lease.release()
+
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        with self._sync_cond:
+            if self._closed:
+                raise RuntimeError("Scheduler is closed")
+            async_queued = self._queue.qsize() if self._queue else 0
+            can_fast_enter = (
+                self._local_queued == 0
+                and async_queued == 0
+                and self._local_in_flight < self._max_concurrency
+                and self._local_used_memory_mb + memory_mb <= self._max_memory_mb
+            )
+            if not can_fast_enter:
+                if self._local_queued + async_queued >= self._max_queue_size:
+                    raise CapacityError(f"Scheduler queue is full (max: {self._max_queue_size})")
+                self._local_queued += 1
+                try:
+                    while True:
+                        if self._closed:
+                            raise RuntimeError("Scheduler is closed")
+                        if (
+                            self._local_in_flight < self._max_concurrency
+                            and self._local_used_memory_mb + memory_mb <= self._max_memory_mb
+                        ):
+                            break
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError("Timed out waiting for Go Judge limiter slot")
+                            self._sync_cond.wait(timeout=remaining)
+                        else:
+                            self._sync_cond.wait()
+                finally:
+                    self._local_queued -= 1
+
+            self._local_in_flight += 1
+            self._local_used_memory_mb += memory_mb
+
+        try:
+            return func()
+        finally:
+            with self._sync_cond:
+                self._local_in_flight -= 1
+                self._local_used_memory_mb -= memory_mb
+                self._sync_cond.notify_all()
+            if self._bound_loop is not None and not self._bound_loop.is_closed() and not self._closed:
+                try:
+                    self._bound_loop.call_soon_threadsafe(self._dispatch)
+                except RuntimeError:
+                    pass
+
+    def _purge_cancelled(self) -> None:
+        if self._queue is None:
+            return
         pending = []
         while not self._queue.empty():
             entry = self._queue.get_nowait()
@@ -175,18 +408,39 @@ class TaskScheduler:
         for entry in pending:
             self._queue.put_nowait(entry)
 
-    def _dispatch(self):
-        while self._in_flight < self._max_concurrency and not self._queue.empty():
-            item = self._queue.get_nowait()
-            if item.future.cancelled():
-                self._queue.task_done()
-                continue
-            self._in_flight += 1
-            task = asyncio.create_task(self._execute_task(item))
-            self._running[item.task_id] = task
-            task.add_done_callback(lambda done, item=item: self._finished(item, done))
+    def _dispatch(self) -> None:
+        if self._queue is None or self._closed:
+            return
+        deferred = []
+        blocked_min_priority: Optional[int] = None
 
-    async def _execute_task(self, item):
+        with self._sync_cond:
+            while self._local_in_flight < self._max_concurrency and not self._queue.empty():
+                item = self._queue.get_nowait()
+                if item.future.cancelled():
+                    self._queue.task_done()
+                    continue
+
+                if blocked_min_priority is not None and item.priority > blocked_min_priority:
+                    deferred.append(item)
+                    continue
+
+                if self._local_used_memory_mb + item.memory_mb > self._max_memory_mb:
+                    if blocked_min_priority is None or item.priority < blocked_min_priority:
+                        blocked_min_priority = item.priority
+                    deferred.append(item)
+                    continue
+
+                self._local_in_flight += 1
+                self._local_used_memory_mb += item.memory_mb
+                task = asyncio.create_task(self._execute_task(item))
+                self._running[item.task_id] = task
+                task.add_done_callback(lambda done, item=item: self._finished(item, done))
+
+            for entry in deferred:
+                self._queue.put_nowait(entry)
+
+    async def _execute_task(self, item: QueuedTask) -> None:
         try:
             result = await item.func()
             if not item.future.done():
@@ -198,30 +452,40 @@ class TaskScheduler:
             if not item.future.done():
                 item.future.set_exception(exc)
 
-    def _finished(self, item, task):
+    def _finished(self, item: QueuedTask, task: asyncio.Task[Any]) -> None:
         if task.cancelled():
             item.future.cancel()
-        self._in_flight -= 1
+        with self._sync_cond:
+            self._local_in_flight -= 1
+            self._local_used_memory_mb -= item.memory_mb
+            self._sync_cond.notify_all()
         self._running.pop(item.task_id, None)
-        self._queue.task_done()
+        if self._queue is not None:
+            self._queue.task_done()
         if not self._closed:
             self._dispatch()
 
-    async def aclose(self):
-        """关闭调度器：取消所有排队与正在运行的任务并等待其退出.
-
-        关闭后再调用 schedule 会抛出 RuntimeError。
-        """
+    async def aclose(self) -> None:
         self._closed = True
+        with self._sync_cond:
+            self._sync_cond.notify_all()
         if self._queue is not None:
             while not self._queue.empty():
                 item = self._queue.get_nowait()
                 item.future.cancel()
                 self._queue.task_done()
         tasks = list(self._running.values())
-        for task in tasks:
+        current = asyncio.current_task()
+        to_cancel = [task for task in tasks if task is not current]
+        for task in to_cancel:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if to_cancel:
+            await asyncio.gather(*to_cancel, return_exceptions=True)
 
 
-default_scheduler = Lazy(TaskScheduler)
+def _create_default_scheduler() -> TaskScheduler:
+    shared = not _env_flag_disabled("GO_JUDGE_SHARED_LIMITER")
+    return TaskScheduler(shared=shared)
+
+
+default_scheduler = Lazy(_create_default_scheduler)

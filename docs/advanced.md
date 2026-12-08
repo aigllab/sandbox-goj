@@ -6,15 +6,17 @@
 
 ### 同步与异步的执行路径
 
-- `run_code`（同步）：直接执行，**不经过调度器**，无排队与并发限制。
-- `a_run_code`（异步）：提交到调度器，按优先级排队，受 `max_concurrency` 约束。
+- `run_code`（同步）：默认经过限制器（`use_limiter=True`）执行并发槽位与内存预算保护，可传 `use_limiter=False` 显式绕过。
+- `a_run_code`（异步）：经由调度器按优先级排队，同时受 `max_concurrency` 与 `max_memory_mb` 约束。
 - `raw_run` / `a_raw_run`：均不经过调度器，并发由调用方自行控制。
 
-### 容量配置
+### 容量配置与多 Worker 协同
 
-- `max_concurrency`：显式传入 > 环境变量 `GO_JUDGE_CONCURRENCY_LIMIT` > `max(2, cpu_count)`。建议与服务端并发上限（部署侧 `GOJUDGE_PARALLELISM`）保持一致，避免应用侧持续提交服务端无力处理的任务。
-- `max_queue_size`（默认 100）：有界队列是过载保护——队列满时新任务立即抛出 `CapacityError`，而不是无限堆积。
-- 队列与事件循环惰性绑定：调度器在首次 `schedule` 时才创建队列。同一个调度器实例不要跨多个 `asyncio.run` 使用；每个事件循环使用独立调度器（或显式创建）。
+- `max_concurrency`：显式传入 > 环境变量 `GO_JUDGE_CONCURRENCY_LIMIT` > 按 CPU 与可用内存自动推导。建议与服务端并发上限（部署侧 `GOJUDGE_PARALLELISM`）保持一致。
+- `max_memory_mb`：显式传入 > 环境变量 `GO_JUDGE_MEMORY_BUDGET_MB` > 按宿主机/cgroup 可用内存自动推导（2核2G 档位默认 `700 MB`），防止多个重编译任务同时运行引发 OOM。
+- `shared`：全局单例 `default_scheduler` 默认启用单机跨进程模式（基于 POSIX `flock` 租约文件），适用于 `uvicorn --workers N` / `gunicorn` 等单机多 Worker 部署，且 Worker 进程被 `kill -9` 后自动释放槽位。
+- `max_queue_size`（默认 100）：有界队列是过载保护——队列满或单任务内存超出总预算时立即抛出 `CapacityError`。
+- 异步连接池与跨事件循环复用：`GoJudgeClient` 自动按活跃事件循环管理 `httpx.AsyncClient` 连接池，支持多次 `asyncio.run(...)` 复用同一客户端实例；应用退出时调用 `close()` / `await aclose()` 释放连接。
 
 ### 优先级与超时
 
@@ -135,7 +137,7 @@ if __name__ == "__main__":
 
 `run_code` / `a_run_code` 对 C / C++ 自动拆分为两个阶段：
 
-1. **编译**：`gcc -O2`（C）或 `g++ -O3 -std=c++17`（C++），可执行文件经 `copyOutCached` 存入文件缓存。编译阶段使用固定的宽松上限：CPU 10 秒、墙钟 20 秒、内存 512 MB，不受 `time_limit_ms` / `memory_limit_mb` 影响。
+1. **编译**：`gcc -O2`（C）或 `g++ -O2 -std=c++17`（C++，可通过 `cpp_opt` / `GO_JUDGE_CPP_OPT` 设为 `-O3`），可执行文件经 `copyOutCached` 存入文件缓存。编译阶段使用 CPU 10 秒、墙钟 20 秒、自适应内存上限（<=2.5G 机器默认 `384 MB`，>=4G 默认 `512 MB`，可通过 `compile_memory_mb` / `GO_JUDGE_COMPILE_MEMORY_MB` 调整），不受 `time_limit_ms` / `memory_limit_mb` 影响。
 2. **执行**：以 `copyIn` 引用缓存的可执行文件运行，应用调用方传入的资源上限；无论成败，结束后自动删除缓存的可执行文件。
 
 编译失败时不会进入执行阶段，返回结果的 `status` 为 SDK 合成的 `"Compile Error"`，`stderr` 携带编译器输出。Python 为单阶段直接执行。

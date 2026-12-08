@@ -35,6 +35,11 @@ def __init__(
     scheduler: Optional[TaskScheduler] = None,
     auth_token: Optional[str] = None,
     headers: Optional[Dict[str, str]] = None,
+    max_connections: Optional[int] = None,
+    max_keepalive_connections: Optional[int] = None,
+    keepalive_expiry: float = 30.0,
+    compile_memory_mb: Optional[int] = None,
+    cpp_opt: Optional[str] = None,
 ) -> None
 ```
 
@@ -44,13 +49,18 @@ def __init__(
 | --- | --- | --- | --- |
 | `base_url` | `Optional[str]` | `None` | 服务基础地址；为 `None` 时读取环境变量 `GO_JUDGE_API_BASE`，未设置则用 `http://127.0.0.1:5050`；末尾斜杠自动去除 |
 | `timeout` | `float` | `30.0` | 单次服务调用的超时秒数 |
-| `scheduler` | `Optional[TaskScheduler]` | `None` | 并发任务调度器；为 `None` 时使用全局懒加载单例 `default_scheduler` |
+| `scheduler` | `Optional[TaskScheduler]` | `None` | 并发与内存预算感知调度器；未传时使用 `default_scheduler`（或按自定义 `base_url` 自动隔离共享作用域） |
 | `auth_token` | `Optional[str]` | `None` | 认证令牌；为 `None` 时读取环境变量 `GO_JUDGE_AUTH_TOKEN`；均未设置时不发送认证头（兼容无认证的内网部署） |
 | `headers` | `Optional[Dict[str, str]]` | `None` | 附加请求头字段（如网关自定义鉴权头） |
+| `max_connections` | `Optional[int]` | `None` | HTTP 连接池最大连接数；默认读取 `GO_JUDGE_MAX_CONNECTIONS` 或按并发自适应 |
+| `max_keepalive_connections` | `Optional[int]` | `None` | HTTP 连接池保活连接数；默认读取 `GO_JUDGE_MAX_KEEPALIVE_CONNECTIONS` 或按并发自适应 |
+| `keepalive_expiry` | `float` | `30.0` | 空闲长连接保活秒数 |
+| `compile_memory_mb` | `Optional[int]` | `None` | C/C++ 编译内存上限 (MB)；默认随机器可用内存自适应（<=2.5G 为 `384`，>=4G 为 `512`） |
+| `cpp_opt` | `Optional[str]` | `None` | C/C++ 编译优化级别；默认读取 `GO_JUDGE_CPP_OPT` 或 `"-O2"` |
 
-**返回值**：`None`。初始化不发起任何网络调用。
+**返回值**：`None`。初始化不发起任何网络调用，底层 HTTP 连接池按需惰性创建并在请求间复用；支持 `with GoJudgeClient()` / `async with GoJudgeClient()` 自动释放连接池。
 
-**抛出异常**：无（参数校验发生在各方法调用时）。
+**抛出异常**：参数校验不合法时抛出 `ValueError`。
 
 **环境变量**
 
@@ -58,7 +68,12 @@ def __init__(
 | --- | --- | --- |
 | `GO_JUDGE_API_BASE` | 服务基础地址 | `http://127.0.0.1:5050` |
 | `GO_JUDGE_AUTH_TOKEN` | 认证令牌（可选） | 不设置 |
-| `GO_JUDGE_CONCURRENCY_LIMIT` | 默认调度器最大并发数 | `max(2, cpu_count)` |
+| `GO_JUDGE_CONCURRENCY_LIMIT` | 默认调度器最大并发数 | 按 CPU 与可用内存自动推导 |
+| `GO_JUDGE_MEMORY_BUDGET_MB` | 并发任务总内存预算 (MB) | 按机器/cgroup 内存自动推导 |
+| `GO_JUDGE_COMPILE_MEMORY_MB` | C/C++ 编译阶段内存上限 (MB) | `384` / `512` |
+| `GO_JUDGE_CPP_OPT` | C/C++ 编译优化级别 | `-O2` |
+| `GO_JUDGE_SHARED_LIMITER` | 是否启用单机跨进程共享限制器 | 启用（设为 `0` 关闭） |
+| `GO_JUDGE_LIMITER_DIR` | 跨进程租约目录 | `/dev/shm/sandbox-goj` |
 
 **完整示例**（对应 [examples/service_info.py](../examples/service_info.py)，CI 已验证）
 
@@ -88,11 +103,11 @@ if __name__ == "__main__":
 
 ## 2. 高层执行
 
-> **同步与异步的关键差异**：`run_code` 直接执行，**不经过调度器**，没有 `priority` / `schedule_timeout` 参数；`a_run_code` 经由调度器排队与限流，支持优先级与总超时。需要并发控制时必须使用异步版本。
+> **同步与异步的执行策略**：`run_code` 与 `a_run_code` 默认均接入限制器以保护小内存与多 Worker 部署（可通过 `use_limiter=False` 显式绕过）；其中 `a_run_code` 经由完整异步优先级队列与超时取消机制运行。
 
 ### `GoJudgeClient.run_code`
 
-在沙箱中执行单段代码，返回清洗后的评测结果字典。
+在沙箱中执行单段代码，返回清洗后的评测结果字典（默认受限制器并发与内存预算约束）。
 
 **方法签名**
 
@@ -105,6 +120,9 @@ def run_code(
     time_limit_ms: int = 2000,
     memory_limit_mb: int = 128,
     clock_limit_ms: Optional[int] = None,
+    priority: int = TaskPriority.NORMAL,
+    schedule_timeout: Optional[float] = None,
+    use_limiter: bool = True,
 ) -> Dict[str, Any]
 ```
 
@@ -118,12 +136,17 @@ def run_code(
 | `time_limit_ms` | `int` | `2000` | CPU 时间上限（毫秒），必须为正数 |
 | `memory_limit_mb` | `int` | `128` | 内存上限（MB），必须为正数 |
 | `clock_limit_ms` | `Optional[int]` | `None` | 墙钟时间上限（毫秒）；为 `None` 时取 `time_limit_ms` 的 3 倍 |
+| `priority` | `int` | `TaskPriority.NORMAL` | 限制器排队优先级，数值越小越优先 |
+| `schedule_timeout` | `Optional[float]` | `None` | 等待限制器槽位的超时秒数；`None` 表示不限制 |
+| `use_limiter` | `bool` | `True` | 是否接入限制器 |
 
 **返回值**：`Dict[str, Any]`，键与含义见[返回值字典 schema](#8-返回值字典-schema)。C / C++ 采用编译加执行两阶段流程，编译失败时 `status` 为 `"Compile Error"`（SDK 合成状态），`stderr` 携带编译器输出。
 
 **抛出异常**
 
 - `ValueError`：语言不支持，或资源上限非正数。
+- `CapacityError`：调度队列已满，或任务内存需求超过当前机器安全预算。
+- `TimeoutError`：等待限制器槽位超过 `schedule_timeout`。
 - `ProtocolError`：服务返回的结果结构不符合预期。
 - `AuthenticationError` / `httpx.HTTPStatusError` / `httpx.HTTPError`：见[异常体系](#9-异常体系)。
 
@@ -170,6 +193,7 @@ async def a_run_code(
     clock_limit_ms: Optional[int] = None,
     priority: int = TaskPriority.NORMAL,
     schedule_timeout: Optional[float] = None,
+    use_limiter: bool = True,
 ) -> Dict[str, Any]
 ```
 
@@ -179,6 +203,7 @@ async def a_run_code(
 | --- | --- | --- | --- |
 | `priority` | `int` | `TaskPriority.NORMAL` | 调度优先级，数值越小越优先，见 [TaskPriority](#taskpriority) |
 | `schedule_timeout` | `Optional[float]` | `None` | 排队加执行的总超时秒数；`None` 表示不限制 |
+| `use_limiter` | `bool` | `True` | 是否接入调度器限制 |
 
 **返回值**：`Dict[str, Any]`，键与 `run_code` 一致。
 
@@ -862,7 +887,7 @@ if __name__ == "__main__":
 
 ### `sandbox_goj.run_code`
 
-在沙箱中执行单段代码并返回清洗后的评测结果（使用全局默认客户端；不经过调度器）。
+在沙箱中执行单段代码并返回清洗后的评测结果（使用全局默认客户端 `goj_client`，默认接入共享限制器）。
 
 **方法签名**
 
@@ -874,6 +899,9 @@ def run_code(
     time_limit_ms: int = 2000,
     memory_limit_mb: int = 128,
     clock_limit_ms: Optional[int] = None,
+    priority: int = TaskPriority.NORMAL,
+    schedule_timeout: Optional[float] = None,
+    use_limiter: bool = True,
 ) -> Dict[str, Any]
 ```
 
@@ -921,6 +949,7 @@ async def a_run_code(
     clock_limit_ms: Optional[int] = None,
     priority: int = TaskPriority.NORMAL,
     schedule_timeout: Optional[float] = None,
+    use_limiter: bool = True,
 ) -> Dict[str, Any]
 ```
 
@@ -1083,6 +1112,10 @@ def __init__(
     self,
     max_concurrency: Optional[int] = None,
     max_queue_size: int = 100,
+    max_memory_mb: Optional[int] = None,
+    shared: Optional[bool] = None,
+    scope: Optional[str] = None,
+    limiter_dir: Optional[str] = None,
 ) -> None
 ```
 
@@ -1090,8 +1123,12 @@ def __init__(
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `max_concurrency` | `Optional[int]` | `None` | 最大并行任务数；为 `None` 时读取环境变量 `GO_JUDGE_CONCURRENCY_LIMIT`，未设置则取 `max(2, cpu_count)` |
+| `max_concurrency` | `Optional[int]` | `None` | 最大并行任务数；为 `None` 时读取 `GO_JUDGE_CONCURRENCY_LIMIT` 或按 CPU/内存自动推导 |
 | `max_queue_size` | `int` | `100` | 等待队列最大长度，超出则拒绝新任务 |
+| `max_memory_mb` | `Optional[int]` | `None` | 并发任务总内存预算 (MB)；为 `None` 时读取 `GO_JUDGE_MEMORY_BUDGET_MB` 或按机器/cgroup 内存自动推导 |
+| `shared` | `Optional[bool]` | `None` | 是否启用单机跨进程共享限制器；显式实例化默认 `False`，`default_scheduler` 默认 `True` |
+| `scope` | `Optional[str]` | `None` | 跨进程限制器作用域标识（不同 `base_url` 自动隔离） |
+| `limiter_dir` | `Optional[str]` | `None` | 跨进程租约目录；默认读取 `GO_JUDGE_LIMITER_DIR` 或使用 `/dev/shm/sandbox-goj` |
 
 **返回值**：`None`。初始化不绑定事件循环；队列在首次 `schedule` 时惰性创建。
 
@@ -1148,6 +1185,7 @@ async def schedule(
     func: Callable[[], Awaitable[T]],
     priority: int = TaskPriority.NORMAL,
     timeout: Optional[float] = None,
+    memory_mb: int = 0,
 ) -> T
 ```
 
@@ -1158,6 +1196,7 @@ async def schedule(
 | `func` | `Callable[[], Awaitable[T]]` | 必填 | 无参异步调用函数（返回 awaitable 的可调用对象） |
 | `priority` | `int` | `TaskPriority.NORMAL` | 数值越小越优先；同优先级按提交顺序执行 |
 | `timeout` | `Optional[float]` | `None` | 排队加执行的总超时秒数；`None` 表示不限制 |
+| `memory_mb` | `int` | `0` | 本次任务预估占用的内存预算 (MB)；超过总预算时立即抛 `CapacityError` |
 
 **返回值**：`T`，即 `func` 的返回值。
 
@@ -1270,9 +1309,13 @@ def get_metrics(self) -> Dict[str, Any]
 | 键 | 类型 | 说明 |
 | --- | --- | --- |
 | `max_concurrency` | `int` | 并发上限 |
+| `max_memory_mb` | `int` | 并发内存预算上限 (MB) |
 | `in_flight` | `int` | 正在运行的任务数 |
+| `used_memory_mb` | `int` | 当前已占用内存预算 (MB) |
 | `queued` | `int` | 排队等待的任务数 |
 | `max_queue_size` | `int` | 队列容量 |
+| `shared` | `bool` | 是否处于单机跨进程共享模式 |
+| `scope` | `Optional[str]` | 跨进程作用域标识 |
 
 **抛出异常**：无。
 

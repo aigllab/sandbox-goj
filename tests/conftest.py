@@ -8,14 +8,14 @@ import sandbox_goj.goj as goj_module
 import sandbox_goj.scheduler as scheduler_module
 from sandbox_goj.goj import GoJudgeClient
 from sandbox_goj.lazy import Lazy
-from sandbox_goj.scheduler import TaskScheduler
+from sandbox_goj.scheduler import _create_default_scheduler
 
 
 @pytest.fixture
 def patch_transport(monkeypatch):
     """返回 apply(handler)：把 handler 经 MockTransport 注入 httpx 客户端工厂。
 
-    GoJudgeClient 每次调用都新建 httpx.Client / AsyncClient，
+    GoJudgeClient 延迟实例化底层 httpx.Client / AsyncClient 连接池，
     因此替换工厂即可让所有请求走内存模拟服务，无需真实网络。
     """
 
@@ -39,16 +39,23 @@ def patch_transport(monkeypatch):
 
 
 @pytest.fixture
-def fresh_singletons(monkeypatch):
-    """把 goj_client / default_scheduler 的全部绑定替换为全新 Lazy 实例。
+def fresh_singletons(monkeypatch, tmp_path):
+    """把 goj_client / default_scheduler 的全部绑定替换为全新 Lazy 实例，并隔离环境变量与租约目录."""
+    for env_name in (
+        "GO_JUDGE_AUTH_TOKEN",
+        "GO_JUDGE_CONCURRENCY_LIMIT",
+        "GO_JUDGE_MEMORY_BUDGET_MB",
+        "GO_JUDGE_COMPILE_MEMORY_MB",
+        "GO_JUDGE_CPP_OPT",
+        "GO_JUDGE_SHARED_LIMITER",
+        "GO_JUDGE_LIMITER_SCOPE",
+        "GO_JUDGE_MAX_CONNECTIONS",
+        "GO_JUDGE_MAX_KEEPALIVE_CONNECTIONS",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setenv("GO_JUDGE_LIMITER_DIR", str(tmp_path / "limiter"))
 
-    default_scheduler 有三处绑定（scheduler 模块、goj 模块、包顶层），
-    goj_client 有两处（goj 模块的 default_client、包顶层）。
-    TaskScheduler 的队列会绑定首次使用它的事件循环；不重置的话，
-    第二个 asyncio.run 的测试会报跨事件循环错误。
-    """
-    monkeypatch.delenv("GO_JUDGE_AUTH_TOKEN", raising=False)
-    new_scheduler = Lazy(TaskScheduler)
+    new_scheduler = Lazy(_create_default_scheduler)
     new_client = Lazy(GoJudgeClient)
     monkeypatch.setattr(scheduler_module, "default_scheduler", new_scheduler)
     monkeypatch.setattr(goj_module, "default_scheduler", new_scheduler)

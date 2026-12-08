@@ -1,23 +1,42 @@
-"""Go Judge (go-judge) 沙箱服务客户端模块.
+"""Go Judge (go-judge) 沙箱 API 客户端模块.
 
 提供两个层级的能力:
-1. 原生接口: raw_run / a_raw_run 直接提交执行请求字典, 以及文件缓存与服务信息方法
-2. 高层封装: run_code / a_run_code 快速执行 Python / C / C++ 并清洗评测结果
+1. 底层原始 REST 映射: raw_run, get_version, get_config, list_files, upload_file, download_file, delete_file 等
+2. 高层业务封装: run_code, a_run_code, 支持 Python, C, C++ 等快速测试与结果清洗，并内置连接池复用与调度器协同
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
-from typing import Any, Dict, List, Optional, Union
+import threading
+import weakref
+from typing import Any, Dict, List, Optional, Tuple, Union
 import httpx
 
 from sandbox_goj.errors import AuthenticationError, ProtocolError
 from sandbox_goj.lazy import Lazy
-from sandbox_goj.scheduler import TaskPriority, TaskScheduler, default_scheduler
+from sandbox_goj.limiter import compute_default_limits, scope_for_base_url
+from sandbox_goj.scheduler import (
+    TaskPriority,
+    TaskScheduler,
+    _env_flag_disabled,
+    default_scheduler,
+)
+
+
+def _cleanup_sync_state(state: Dict[str, Optional[httpx.Client]]) -> None:
+    client = state.get("sync")
+    state["sync"] = None
+    if client is not None and not client.is_closed:
+        try:
+            client.close()
+        except Exception:
+            pass
 
 
 class GoJudgeClient:
-    """Go Judge 沙箱服务客户端."""
+    """Go Judge 沙箱服务客户端（支持 HTTP 长连接池复用与同步/异步统一限流）."""
 
     def __init__(
         self,
@@ -26,26 +45,193 @@ class GoJudgeClient:
         scheduler: Optional[TaskScheduler] = None,
         auth_token: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
+        max_connections: Optional[int] = None,
+        max_keepalive_connections: Optional[int] = None,
+        keepalive_expiry: float = 30.0,
+        compile_memory_mb: Optional[int] = None,
+        cpp_opt: Optional[str] = None,
     ) -> None:
         """初始化 Go Judge 客户端.
 
         Args:
-            base_url: 服务基础地址，默认读取环境变量 GO_JUDGE_API_BASE，
-                      未设置时使用 http://127.0.0.1:5050；末尾斜杠会被去除。
-            timeout: 单次服务调用的超时秒数。
-            scheduler: 并发任务调度器；默认使用全局懒加载单例 default_scheduler。
-            auth_token: 可选认证令牌；未传时回退读取环境变量 GO_JUDGE_AUTH_TOKEN，
-                        均未设置时不发送认证头（兼容无认证的内网部署）。
-            headers: 附加请求头字段（如网关自定义鉴权头）。
+            base_url: Go Judge 服务基础地址，默认读取 GO_JUDGE_API_BASE 或 http://127.0.0.1:5050
+            timeout: HTTP 请求超时秒数
+            scheduler: 并发与内存预算感知调度器；未传且使用自定义 base_url 时自动按地址隔离作用域
+            auth_token: 可选 Bearer Token；未传时回退读取 GO_JUDGE_AUTH_TOKEN，
+                        均未设置时不发送认证头（兼容无认证集群内网部署）
+            headers: 可选额外 HTTP 请求头（如网关自定义鉴权头）
+            max_connections: HTTP 连接池最大连接数，默认读取 GO_JUDGE_MAX_CONNECTIONS
+            max_keepalive_connections: HTTP 连接池保活连接数，默认读取 GO_JUDGE_MAX_KEEPALIVE_CONNECTIONS
+            keepalive_expiry: 空闲长连接保活秒数
+            compile_memory_mb: C/C++ 编译阶段内存上限 (MB)，默认随机器可用内存自适应（2G 档位 384MB）
+            cpp_opt: C/C++ 编译优化级别，默认读取 GO_JUDGE_CPP_OPT 或 "-O2"
         """
-        self.base_url = (
-            base_url or os.getenv("GO_JUDGE_API_BASE", "http://127.0.0.1:5050")
-        ).rstrip("/")
+        default_base = os.getenv("GO_JUDGE_API_BASE", "http://127.0.0.1:5050").rstrip("/")
+        self.base_url = (base_url or default_base).rstrip("/")
         self.timeout = timeout
-        self.scheduler = scheduler or default_scheduler
+
+        if scheduler is not None:
+            self.scheduler: Any = scheduler
+        elif base_url is not None and self.base_url != default_base:
+            shared = not _env_flag_disabled("GO_JUDGE_SHARED_LIMITER")
+            self.scheduler = TaskScheduler(
+                shared=shared,
+                scope=scope_for_base_url(self.base_url),
+            )
+        else:
+            self.scheduler = default_scheduler
+
         token = auth_token if auth_token is not None else os.getenv("GO_JUDGE_AUTH_TOKEN")
         self.auth_token: Optional[str] = token or None
         self.headers: Dict[str, str] = dict(headers) if headers else {}
+
+        defaults = compute_default_limits()
+        if compile_memory_mb is not None:
+            self.compile_memory_mb = int(compile_memory_mb)
+        else:
+            env_compile_mem = os.getenv("GO_JUDGE_COMPILE_MEMORY_MB")
+            self.compile_memory_mb = (
+                int(env_compile_mem)
+                if env_compile_mem is not None
+                else defaults["compile_memory_mb"]
+            )
+        if self.compile_memory_mb <= 0:
+            raise ValueError("compile_memory_mb must be positive")
+
+        raw_opt = cpp_opt if cpp_opt is not None else os.getenv("GO_JUDGE_CPP_OPT", "-O2")
+        self.cpp_opt = raw_opt.strip()
+        if not self.cpp_opt:
+            raise ValueError("cpp_opt must be a nonempty string")
+
+        if max_connections is None:
+            env_max_conn = os.getenv("GO_JUDGE_MAX_CONNECTIONS")
+            self._max_connections: Optional[int] = (
+                int(env_max_conn) if env_max_conn is not None else None
+            )
+        else:
+            self._max_connections = int(max_connections)
+        if self._max_connections is not None and self._max_connections < 1:
+            raise ValueError("max_connections must be positive")
+
+        if max_keepalive_connections is None:
+            env_keepalive = os.getenv("GO_JUDGE_MAX_KEEPALIVE_CONNECTIONS")
+            self._max_keepalive_connections: Optional[int] = (
+                int(env_keepalive) if env_keepalive is not None else None
+            )
+        else:
+            self._max_keepalive_connections = int(max_keepalive_connections)
+        if self._max_keepalive_connections is not None and self._max_keepalive_connections < 0:
+            raise ValueError("max_keepalive_connections must be non-negative")
+
+        if keepalive_expiry < 0:
+            raise ValueError("keepalive_expiry must be non-negative")
+        self._keepalive_expiry = float(keepalive_expiry)
+
+        self._sync_state: Dict[str, Optional[httpx.Client]] = {"sync": None}
+        self._sync_lock = threading.Lock()
+        self._finalizer = weakref.finalize(self, _cleanup_sync_state, self._sync_state)
+
+        self._async_clients: Dict[
+            int, Tuple[weakref.ref[asyncio.AbstractEventLoop], httpx.AsyncClient]
+        ] = {}
+        self._async_lock = threading.Lock()
+        self._closed = False
+
+    def _build_http_limits(self) -> httpx.Limits:
+        concurrency = max(1, int(self.scheduler.max_concurrency))
+        max_conn = (
+            self._max_connections if self._max_connections is not None else max(16, concurrency * 4)
+        )
+        max_keepalive = (
+            self._max_keepalive_connections
+            if self._max_keepalive_connections is not None
+            else max(8, concurrency * 2)
+        )
+        max_keepalive = min(max_keepalive, max_conn)
+        return httpx.Limits(
+            max_connections=max_conn,
+            max_keepalive_connections=max_keepalive,
+            keepalive_expiry=self._keepalive_expiry,
+        )
+
+    def _get_sync_client(self) -> httpx.Client:
+        with self._sync_lock:
+            if self._closed:
+                raise RuntimeError("GoJudgeClient is closed")
+            client = self._sync_state.get("sync")
+            if client is None or client.is_closed:
+                client = httpx.Client(timeout=self.timeout, limits=self._build_http_limits())
+                self._sync_state["sync"] = client
+            return client
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        loop_id = id(loop)
+        with self._async_lock:
+            if self._closed:
+                raise RuntimeError("GoJudgeClient is closed")
+            stale_ids = []
+            for key, (loop_ref, existing_client) in self._async_clients.items():
+                owner = loop_ref()
+                if owner is None or owner.is_closed() or existing_client.is_closed:
+                    stale_ids.append(key)
+            for key in stale_ids:
+                self._async_clients.pop(key, None)
+
+            entry = self._async_clients.get(loop_id)
+            if entry is not None:
+                loop_ref, existing_client = entry
+                if loop_ref() is loop and not existing_client.is_closed:
+                    return existing_client
+
+            client = httpx.AsyncClient(timeout=self.timeout, limits=self._build_http_limits())
+            self._async_clients[loop_id] = (weakref.ref(loop), client)
+            return client
+
+    def close(self) -> None:
+        """关闭同步 HTTP 连接池并释放资源."""
+        with self._sync_lock:
+            self._closed = True
+            client = self._sync_state.get("sync")
+            self._sync_state["sync"] = None
+        if client is not None and not client.is_closed:
+            client.close()
+
+    async def aclose(self) -> None:
+        """异步关闭当前事件循环中的 HTTP 连接池及同步连接池."""
+        self.close()
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        to_close: List[httpx.AsyncClient] = []
+        with self._async_lock:
+            entries = list(self._async_clients.values())
+            self._async_clients.clear()
+        for loop_ref, client in entries:
+            owner = loop_ref()
+            if (
+                current_loop is not None
+                and owner is current_loop
+                and not current_loop.is_closed()
+                and not client.is_closed
+            ):
+                to_close.append(client)
+        for client in to_close:
+            await client.aclose()
+
+    def __enter__(self) -> "GoJudgeClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    async def __aenter__(self) -> "GoJudgeClient":
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
 
     def _build_headers(self) -> Optional[Dict[str, str]]:
         merged = dict(self.headers)
@@ -72,10 +258,10 @@ class GoJudgeClient:
             if extra:
                 headers = {**headers, **extra}
             kwargs["headers"] = headers
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.request(method, url, **kwargs)
-            self._raise_for_status(resp, url)
-            return resp
+        client = self._get_sync_client()
+        resp = client.request(method, url, **kwargs)
+        self._raise_for_status(resp, url)
+        return resp
 
     async def _a_request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         url = f"{self.base_url}{path}"
@@ -85,49 +271,24 @@ class GoJudgeClient:
             if extra:
                 headers = {**headers, **extra}
             kwargs["headers"] = headers
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.request(method, url, **kwargs)
-            self._raise_for_status(resp, url)
-            return resp
+        client = self._get_async_client()
+        resp = await client.request(method, url, **kwargs)
+        self._raise_for_status(resp, url)
+        return resp
 
     # ----------------------------------------------------------------------
-    # 1. 服务信息接口
+    # 1. 基础管理与信息接口 (底层映射)
     # ----------------------------------------------------------------------
     def get_version(self) -> Dict[str, Any]:
-        """获取沙箱服务的编译器与 Go 运行时版本信息.
-
-        Returns:
-            版本信息字典（如 buildVersion 等键，具体以服务版本为准）。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """获取沙箱编译与 Go 运行时版本 (/version)."""
         return self._request("GET", "/version").json()
 
     def get_config(self) -> Dict[str, Any]:
-        """获取沙箱服务配置与支持的运行参数.
-
-        Returns:
-            服务配置字典（如并发上限、文件缓存保留时间等，具体以服务版本为准）。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """获取沙箱配置与支持的运行参数 (/config)."""
         return self._request("GET", "/config").json()
 
     def check_health(self) -> bool:
-        """检查沙箱服务是否可连通.
-
-        Returns:
-            服务可达时返回 True；网络故障（不可达、超时等）时返回 False。
-
-        Raises:
-            AuthenticationError: 认证失败不视为网络不可达，直接抛出。
-        """
+        """检查 Go Judge 服务是否可连通（认证失败不视为网络不可达，直接抛出）."""
         try:
             self.get_version()
             return True
@@ -137,174 +298,61 @@ class GoJudgeClient:
             return False
 
     # ----------------------------------------------------------------------
-    # 2. 文件缓存接口
+    # 2. 文件管理接口 (底层映射 /file)
     # ----------------------------------------------------------------------
     def list_files(self) -> Dict[str, str]:
-        """列出沙箱文件缓存中已保存的文件.
-
-        Returns:
-            文件 ID 到文件名的映射字典。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """列出沙箱已缓存的文件 ID 与文件名映射 (GET /file)."""
         return self._request("GET", "/file").json()
 
     async def a_list_files(self) -> Dict[str, str]:
-        """异步列出沙箱文件缓存中已保存的文件.
-
-        Returns:
-            文件 ID 到文件名的映射字典。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """异步列出沙箱已缓存的文件 ID 与文件名映射 (GET /file)."""
         return (await self._a_request("GET", "/file")).json()
 
     def upload_file(self, name: str, content: Union[bytes, str]) -> str:
-        """将文件保存到沙箱文件缓存，返回可在后续执行中引用的文件 ID.
-
-        Args:
-            name: 文件名（含扩展名），用于列表展示。
-            content: 文件内容；传入 str 时自动按 UTF-8 编码。
-
-        Returns:
-            文件 ID 字符串（fileId）。可传给 download_file / delete_file，
-            或在 raw_run 入参字典的 copyIn 中以 {"fileId": ...} 引用。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """上传文件到沙箱存储并返回 fileId (POST /file)."""
         data = content.encode("utf-8") if isinstance(content, str) else content
         resp = self._request("POST", "/file", files={"file": (name, data)})
         return resp.json()
 
     async def a_upload_file(self, name: str, content: Union[bytes, str]) -> str:
-        """异步将文件保存到沙箱文件缓存，返回可在后续执行中引用的文件 ID.
-
-        Args:
-            name: 文件名（含扩展名），用于列表展示。
-            content: 文件内容；传入 str 时自动按 UTF-8 编码。
-
-        Returns:
-            文件 ID 字符串（fileId）。可传给 a_download_file / a_delete_file，
-            或在 a_raw_run 入参字典的 copyIn 中以 {"fileId": ...} 引用。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """异步上传文件到沙箱存储并返回 fileId (POST /file)."""
         data = content.encode("utf-8") if isinstance(content, str) else content
         resp = await self._a_request("POST", "/file", files={"file": (name, data)})
         return resp.json()
 
     def download_file(self, file_id: str) -> bytes:
-        """按文件 ID 读取沙箱缓存文件的原始内容.
-
-        Args:
-            file_id: upload_file 返回的文件 ID。
-
-        Returns:
-            文件内容字节串。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 文件不存在或服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """根据 fileId 下载沙箱缓存文件内容 (GET /file/:fileId)."""
         return self._request("GET", f"/file/{file_id}").content
 
     async def a_download_file(self, file_id: str) -> bytes:
-        """异步按文件 ID 读取沙箱缓存文件的原始内容.
-
-        Args:
-            file_id: a_upload_file 返回的文件 ID。
-
-        Returns:
-            文件内容字节串。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 文件不存在或服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """异步根据 fileId 下载沙箱缓存文件内容 (GET /file/:fileId)."""
         return (await self._a_request("GET", f"/file/{file_id}")).content
 
     def delete_file(self, file_id: str) -> None:
-        """按文件 ID 删除沙箱缓存文件，释放缓存空间.
-
-        Args:
-            file_id: upload_file 返回的文件 ID。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 文件不存在或服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """根据 fileId 删除沙箱缓存文件 (DELETE /file/:fileId)."""
         self._request("DELETE", f"/file/{file_id}")
 
     async def a_delete_file(self, file_id: str) -> None:
-        """异步按文件 ID 删除沙箱缓存文件，释放缓存空间.
-
-        Args:
-            file_id: a_upload_file 返回的文件 ID。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 文件不存在或服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """异步根据 fileId 删除沙箱缓存文件 (DELETE /file/:fileId)."""
         await self._a_request("DELETE", f"/file/{file_id}")
 
     # ----------------------------------------------------------------------
-    # 3. 原生执行接口
+    # 3. 原生沙箱任务执行 (底层直接映射 /run)
     # ----------------------------------------------------------------------
     def raw_run(self, request_payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """按原样提交执行请求字典，在受限沙箱环境中执行程序.
-
-        不做任何清洗或单位换算，适合需要完全控制执行参数的调用方。
-
-        Args:
-            request_payload: 执行请求字典，顶层键为 cmd（命令字典列表）。
-                每个命令字典的键与取值见 docs/advanced.md 的入参字典 schema。
-
-        Returns:
-            原始结果字典列表，与 cmd 中的命令一一对应。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """调用原生 /run 接口在受限制沙箱环境中执行程序."""
         return self._request("POST", "/run", json=request_payload).json()
 
     async def a_raw_run(self, request_payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """异步按原样提交执行请求字典（不经过调度器，适合自行控制并发的调用方）.
-
-        Args:
-            request_payload: 执行请求字典，顶层键为 cmd（命令字典列表）。
-                每个命令字典的键与取值见 docs/advanced.md 的入参字典 schema。
-
-        Returns:
-            原始结果字典列表，与 cmd 中的命令一一对应。
-
-        Raises:
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """异步调用原生 /run 接口 (用于异步 Agent 或 Web 网关)."""
         return (await self._a_request("POST", "/run", json=request_payload)).json()
 
     # ----------------------------------------------------------------------
-    # 4. 高层执行封装
+    # 4. 高层业务封装
     # ----------------------------------------------------------------------
+    def _estimate_memory_mb(self, compiled: bool, memory_limit_mb: int) -> int:
+        return max(self.compile_memory_mb, memory_limit_mb) if compiled else int(memory_limit_mb)
+
     def run_code(
         self,
         code: str,
@@ -313,39 +361,29 @@ class GoJudgeClient:
         time_limit_ms: int = 2000,
         memory_limit_mb: int = 128,
         clock_limit_ms: Optional[int] = None,
+        priority: int = TaskPriority.NORMAL,
+        schedule_timeout: Optional[float] = None,
+        use_limiter: bool = True,
     ) -> Dict[str, Any]:
-        """在沙箱中执行单段代码并返回清洗后的评测结果（同步，不经过调度器）.
-
-        C / C++ 采用编译加执行两阶段流程；编译失败时结果 status 为
-        "Compile Error"（SDK 合成状态），stderr 携带编译器输出。
-
-        Args:
-            code: 源代码文本。
-            language: 语言，支持 python/python3/py、c、cpp/c++（不区分大小写）。
-            stdin: 传给程序的标准输入文本。
-            time_limit_ms: CPU 时间上限（毫秒），必须为正数。
-            memory_limit_mb: 内存上限（MB），必须为正数。
-            clock_limit_ms: 墙钟时间上限（毫秒）；默认取 time_limit_ms 的 3 倍。
-
-        Returns:
-            评测结果字典，键包括:
-            status（评测状态）、stdout、stderr、exit_status、
-            time_ms（毫秒，保留两位小数）、memory_kb（KB，保留两位小数）、
-            raw_result（未清洗的原始结果字典）。
-
-        Raises:
-            ValueError: 语言不支持，或资源上限非正数。
-            ProtocolError: 服务返回的结果结构不符合预期。
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """在 Go Judge 沙箱中执行单段代码并返回清洗后的评测结果（默认受限制器约束）."""
         payload, compiled = self._prepare_execution(
             code, language, stdin, time_limit_ms, memory_limit_mb, clock_limit_ms
         )
-        if not compiled:
-            return self._decode_results(self.raw_run(payload), False)
-        return self._run_compiled_code(payload)
+
+        def _core_run() -> Dict[str, Any]:
+            if not compiled:
+                return self._decode_results(self.raw_run(payload), False)
+            return self._run_compiled_code(payload)
+
+        if not use_limiter:
+            return _core_run()
+
+        return self.scheduler.run_sync(
+            func=_core_run,
+            priority=priority,
+            timeout=schedule_timeout,
+            memory_mb=self._estimate_memory_mb(compiled, memory_limit_mb),
+        )
 
     async def a_run_code(
         self,
@@ -357,48 +395,26 @@ class GoJudgeClient:
         clock_limit_ms: Optional[int] = None,
         priority: int = TaskPriority.NORMAL,
         schedule_timeout: Optional[float] = None,
+        use_limiter: bool = True,
     ) -> Dict[str, Any]:
-        """异步执行单段代码并返回评测结果（经由调度器排队与限流）.
-
-        与 run_code 的执行语义一致（含 C / C++ 两阶段编译执行），
-        但任务会提交到 self.scheduler，按优先级排队并受并发上限约束。
-
-        Args:
-            code: 源代码文本。
-            language: 语言，支持 python/python3/py、c、cpp/c++（不区分大小写）。
-            stdin: 传给程序的标准输入文本。
-            time_limit_ms: CPU 时间上限（毫秒），必须为正数。
-            memory_limit_mb: 内存上限（MB），必须为正数。
-            clock_limit_ms: 墙钟时间上限（毫秒）；默认取 time_limit_ms 的 3 倍。
-            priority: 调度优先级，数值越小越优先，建议使用 TaskPriority。
-            schedule_timeout: 排队加执行的总超时秒数；默认不限制。
-
-        Returns:
-            评测结果字典，键与 run_code 一致。
-
-        Raises:
-            ValueError: 语言不支持，或资源上限非正数。
-            ProtocolError: 服务返回的结果结构不符合预期。
-            CapacityError: 调度器等待队列已满。
-            asyncio.TimeoutError: 超过 schedule_timeout 仍未完成。
-            RuntimeError: 调度器已关闭。
-            AuthenticationError: 服务拒绝认证（凭证无效或权限不足）。
-            httpx.HTTPStatusError: 服务返回其他失败状态。
-            httpx.HTTPError: 网络不可达或请求超时。
-        """
+        """异步执行单段代码并返回评测结果 (默认经由调度器排队与内存预算限流)."""
+        payload, compiled = self._prepare_execution(
+            code, language, stdin, time_limit_ms, memory_limit_mb, clock_limit_ms
+        )
 
         async def _core_run() -> Dict[str, Any]:
-            payload, compiled = self._prepare_execution(
-                code, language, stdin, time_limit_ms, memory_limit_mb, clock_limit_ms
-            )
             if not compiled:
                 return self._decode_results(await self.a_raw_run(payload), False)
             return await self._a_run_compiled_code(payload)
+
+        if not use_limiter:
+            return await _core_run()
 
         return await self.scheduler.schedule(
             func=_core_run,
             priority=priority,
             timeout=schedule_timeout,
+            memory_mb=self._estimate_memory_mb(compiled, memory_limit_mb),
         )
 
     # ----------------------------------------------------------------------
@@ -462,6 +478,7 @@ class GoJudgeClient:
         if not isinstance(file_id, str) or not file_id:
             raise ProtocolError("Compilation did not return a cached executable")
         return results[0], file_id
+
     @staticmethod
     def _parse_single_result(res: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(res, dict) or not isinstance(res.get("status"), str) or not res["status"]:
@@ -508,7 +525,15 @@ class GoJudgeClient:
         if lang in ("python", "python3", "py"):
             return self._build_python_payload(**limits), False
         if lang in ("c", "cpp", "c++"):
-            return self._build_cpp_payload(**limits, is_cpp=lang != "c"), True
+            return (
+                self._build_cpp_payload(
+                    **limits,
+                    is_cpp=lang != "c",
+                    compile_memory_mb=self.compile_memory_mb,
+                    cpp_opt=self.cpp_opt,
+                ),
+                True,
+            )
         raise ValueError(f"Unsupported sandbox language: {language}")
 
     def _decode_results(self, results, compiled):
@@ -559,13 +584,15 @@ class GoJudgeClient:
         cpu_limit: int,
         clock_limit: int,
         memory_limit: int,
+        compile_memory_mb: int = 384,
+        cpp_opt: str = "-O2",
     ) -> Dict[str, Any]:
         compiler = "/usr/bin/g++" if is_cpp else "/usr/bin/gcc"
         src_name = "solution.cpp" if is_cpp else "solution.c"
         compile_args = (
-            [compiler, "-O2", src_name, "-o", "solution"]
+            [compiler, cpp_opt, src_name, "-o", "solution"]
             if not is_cpp
-            else [compiler, "-O3", "-std=c++17", src_name, "-o", "solution"]
+            else [compiler, cpp_opt, "-std=c++17", src_name, "-o", "solution"]
         )
 
         return {
@@ -580,7 +607,7 @@ class GoJudgeClient:
                     ],
                     "cpuLimit": 10_000_000_000,
                     "clockLimit": 20_000_000_000,
-                    "memoryLimit": 512 * 1024 * 1024,
+                    "memoryLimit": int(compile_memory_mb) * 1024 * 1024,
                     "procLimit": 64,
                     "copyIn": {src_name: {"content": code}},
                     "copyOut": ["solution"],
