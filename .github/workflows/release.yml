@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync
-      - run: uv run pytest -m "not integration" --basetemp=.test-tmp/pytest
+      - run: uv run pytest -m "not integration" --basetemp=.test-tmp
       - run: uv build
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
