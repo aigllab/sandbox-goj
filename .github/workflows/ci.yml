@@ -22,6 +22,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync
-      - run: uv run pytest -m "not integration" --basetemp=.test-tmp/pytest
+      - run: uv run pytest -m "not integration" --basetemp=.test-tmp
       - run: uv run ruff check src tests examples
       - run: uv build
