@@ -23,6 +23,11 @@ from sandbox_goj import (
 )
 from sandbox_goj import limiter as limiter_module
 
+requires_posix_flock = pytest.mark.skipif(
+    not limiter_module.POSIX_FLOCK_AVAILABLE,
+    reason="CrossProcessLimiter requires POSIX fcntl.flock",
+)
+
 
 def test_sync_http_client_pool_reused_and_closed(monkeypatch, tmp_path):
     monkeypatch.setenv("GO_JUDGE_LIMITER_DIR", str(tmp_path / "limiter"))
@@ -168,9 +173,9 @@ def test_compute_default_limits_and_cgroup_detection(monkeypatch, tmp_path):
     real_read_text = limiter_module._read_text
 
     def fake_read_text(path: Path):
-        if str(path) == "/sys/fs/cgroup/memory.max":
+        if path.as_posix() == "/sys/fs/cgroup/memory.max":
             return cg_mem.read_text(encoding="utf-8").strip()
-        if str(path) == "/sys/fs/cgroup/memory/memory.limit_in_bytes":
+        if path.as_posix() == "/sys/fs/cgroup/memory/memory.limit_in_bytes":
             return None
         return real_read_text(path)
 
@@ -268,6 +273,7 @@ def test_sync_run_code_limiter_enforcement_and_bypass(patch_transport, tmp_path)
     client.close()
 
 
+@requires_posix_flock
 def test_cross_process_concurrency_and_memory_budget_across_workers(tmp_path):
     limiter_dir = tmp_path / "shared"
     events_file = tmp_path / "events.jsonl"
@@ -339,6 +345,7 @@ with limiter.acquire_sync(memory_mb=int(mem_mb), timeout=10.0):
     assert limiter.get_state() == {"in_flight": 0, "used_memory_mb": 0, "queued": 0}
 
 
+@requires_posix_flock
 def test_cross_process_sigkill_self_healing(tmp_path):
     limiter_dir = tmp_path / "sigkill"
     ready_file = tmp_path / "ready.flag"
@@ -395,6 +402,7 @@ while True:
             proc.wait(timeout=5)
 
 
+@requires_posix_flock
 def test_cross_process_priority_ordering(tmp_path):
     limiter_dir = tmp_path / "prio"
     order_file = tmp_path / "order.txt"
